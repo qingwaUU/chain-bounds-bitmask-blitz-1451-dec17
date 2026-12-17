@@ -1,13 +1,32 @@
-"""Futoshiki fastest solver.
+"""Futoshiki fastest solver: relevant-change, dirty-unit propagation.
+
+Iteration 2: propagation does only work that can change something.
 
 Bitmask domains + inequality chain bounds + arc consistency +
-singleton cascade + hidden singles + MRV search.
+singleton cascade + hidden singles + MRV search, but propagation
+only does work that can change something: a shrunken cell is
+re-queued only when it became a singleton or its min/max moved
+(the only changes peer elimination and arc pruning react to),
+and hidden singles scan only units containing a changed cell.
+Naked pairs run at the initial fixpoint; a node-budget restart
+re-enables them everywhere if a puzzle turns hard.
 Stdlib only (os/sys).
 """
 import os
 import sys
 
-# Per-N cache: (peers, units, full_mask)
+GREATER = [0] * 256
+SMALLER = [0] * 256
+LOW = [0] * 256
+HIGH = [0] * 256
+POP = [0] * 256
+for _d in range(1, 256):
+    GREATER[_d] = 255 & ~(((_d & -_d) << 1) - 1)
+    SMALLER[_d] = (1 << (_d.bit_length() - 1)) - 1
+    LOW[_d] = _d & -_d
+    HIGH[_d] = 1 << (_d.bit_length() - 1)
+    POP[_d] = _d.bit_count()
+
 _CTX = {}
 
 
@@ -15,78 +34,83 @@ def ctx_for(n):
     ctx = _CTX.get(n)
     if ctx is not None:
         return ctx
-    m = n * n
     peers = []
+    ubits = []
     for r in range(n):
         base = r * n
         for c in range(n):
-            ps = [base + j for j in range(n) if j != c]
-            ps += [i * n + c for i in range(n) if i != r]
-            peers.append(ps)
-    units = []
-    for r in range(n):
-        units.append(list(range(r * n, r * n + n)))
-    for c in range(n):
-        units.append([i * n + c for i in range(n)])
-    ctx = (peers, units, (1 << n) - 1)
+            peers.append(tuple(
+                [base + j for j in range(n) if j != c]
+                + [i * n + c for i in range(n) if i != r]))
+            ubits.append((1 << r) | (1 << (n + c)))
+    units = tuple(
+        [tuple(range(r * n, r * n + n)) for r in range(n)]
+        + [tuple(i * n + c for i in range(n)) for c in range(n)])
+    ctx = (peers, units, ubits, (1 << n) - 1)
     _CTX[n] = ctx
     return ctx
 
 
-def propagate(dom, peers, units, full, out_e, in_e, stack):
-    """Propagate to fixpoint in place. Return False on contradiction.
+def propagate(dom, peers, units, ubits, full, out_e, in_e, stack,
+              use_np, dirty):
+    """Propagate to fixpoint in place. False on contradiction.
 
-    stack: cells whose domain just changed.
+    stack: cells to (re)check for singleton/arc effects.
+    dirty: bitmask of units needing a hidden-single scan.
     """
-    inq = bytearray(len(dom))
-    for c in stack:
-        inq[c] = 1
+    push = stack.append
+    pop = stack.pop
     while True:
         while stack:
-            c = stack.pop()
-            inq[c] = 0
+            c = pop()
             d = dom[c]
-            if d == 0:
+            if not d:
                 return False
             if d & (d - 1) == 0:  # singleton: eliminate from peers
-                nd_bit = ~d
+                nd = ~d
                 for p in peers[c]:
                     pd = dom[p]
                     if pd & d:
                         if pd == d:
                             return False
-                        dom[p] = pd & nd_bit
-                        if not inq[p]:
-                            inq[p] = 1
-                            stack.append(p)
-            # Arc consistency on inequality edges incident to c.
-            # c < b  =>  b > min(c)
-            low = d & -d
-            greater = full & ~((low << 1) - 1)
+                        nd2 = pd & nd
+                        dom[p] = nd2
+                        dirty |= ubits[p]
+                        if (nd2 & (nd2 - 1) == 0 or LOW[pd] == d
+                                or HIGH[pd] == d):
+                            push(p)
+            # Arc consistency: c < b => b > min(c); a < c => a < max(c).
+            greater = GREATER[d]
             for b in out_e[c]:
                 bd = dom[b]
                 nb = bd & greater
                 if nb != bd:
-                    if nb == 0:
+                    if not nb:
                         return False
                     dom[b] = nb
-                    if not inq[b]:
-                        inq[b] = 1
-                        stack.append(b)
-            # a < c  =>  a < max(c)
-            smaller = (1 << (d.bit_length() - 1)) - 1
+                    dirty |= ubits[b]
+                    if (nb & (nb - 1) == 0 or LOW[nb] != LOW[bd]
+                            or HIGH[nb] != HIGH[bd]):
+                        push(b)
+            smaller = SMALLER[d]
             for a in in_e[c]:
                 ad = dom[a]
                 na = ad & smaller
                 if na != ad:
-                    if na == 0:
+                    if not na:
                         return False
                     dom[a] = na
-                    if not inq[a]:
-                        inq[a] = 1
-                        stack.append(a)
-        # Hidden singles in every row/column, via once/twice bit tricks.
-        for unit in units:
+                    dirty |= ubits[a]
+                    if (na & (na - 1) == 0 or LOW[na] != LOW[ad]
+                            or HIGH[na] != HIGH[ad]):
+                        push(a)
+        # Hidden singles, dirty units only (once/twice bit trick).
+        dm = dirty
+        dirty = 0
+        while dm:
+            bit = dm & -dm
+            dm ^= bit
+            unit = units[bit.bit_length() - 1]
             once = 0
             twice = 0
             for c in unit:
@@ -97,49 +121,47 @@ def propagate(dom, peers, units, full, out_e, in_e, stack):
                 return False  # some value has no home in this unit
             hs = once & ~twice
             while hs:
-                bit = hs & -hs
-                hs ^= bit
+                b = hs & -hs
+                hs ^= b
                 for c in unit:
-                    if dom[c] & bit:
-                        if dom[c] != bit:
-                            dom[c] = bit
-                            if not inq[c]:
-                                inq[c] = 1
-                                stack.append(c)
+                    if dom[c] & b:
+                        if dom[c] != b:
+                            dom[c] = b
+                            dirty |= ubits[c]
+                            push(c)
                         break
-                else:
-                    return False
         if stack:
             continue
-        # Second tier, only at a hidden-single fixpoint: naked pairs.
-        # Two cells in a unit sharing the same 2-candidate domain lock
-        # those values out of the rest of the unit.
-        if all(d & (d - 1) == 0 for d in dom):
+        if not use_np:
             return True
+        # Naked pairs: two cells in a unit sharing the same
+        # two-candidate domain lock those values out of the unit.
+        changed = False
         for unit in units:
-            twos = []
+            seen = {}
             for c in unit:
                 d = dom[c]
                 x = d & (d - 1)
-                if x and x & (x - 1) == 0:  # exactly two candidates
-                    twos.append(d)
-            for i in range(len(twos)):
-                mask = twos[i]
-                if twos.count(mask) > 2:
+                if x and x & (x - 1) == 0:
+                    seen[d] = seen.get(d, 0) + 1
+            for mask, cnt in seen.items():
+                if cnt > 2:
                     return False
-                if twos.count(mask) == 2 and mask not in twos[:i]:
+                if cnt == 2:
                     keep = ~mask
                     for c in unit:
                         d = dom[c]
                         if d != mask and d & mask:
                             nd = d & keep
-                            if nd == 0:
+                            if not nd:
                                 return False
                             dom[c] = nd
-                            if not inq[c]:
-                                inq[c] = 1
-                                stack.append(c)
-        if not stack:
+                            dirty |= ubits[c]
+                            changed = True
+                            if (nd & (nd - 1) == 0 or LOW[nd] != LOW[d]
+                                    or HIGH[nd] != HIGH[d]):
+                                push(c)
+        if not changed:
             return True
 
 
@@ -147,20 +169,14 @@ class _Budget(Exception):
     pass
 
 
-def search(dom, peers, units, full, out_e, in_e, net, nbr_w, budget):
-    """Branch-and-propagate. Two modes:
+def search(dom, peers, units, ubits, full, out_e, in_e, net,
+           use_np, budget):
+    """MRV branch-and-propagate; ties by inequality degree.
 
-    nbr_w is None (cheap mode): plain MRV, ties by static inequality
-    degree -- fastest per node, and most puzzles need only a handful of
-    nodes. If the node budget runs out, raise _Budget and the caller
-    restarts in strong mode.
-
-    Strong mode: branch on min candidates / weighted dynamic degree,
-    where an unsolved inequality neighbour weighs 30x an unsolved
-    row/col peer. Inequalities are what propagation cannot fully
-    settle, so cells entangled in many of them are the informative
-    branches (measured ~3x fewer nodes than MRV on minimal unique
-    N=8 grids, at a higher per-node cost easy puzzles should not pay).
+    Values are tried small-first for cells that must be smaller
+    than many others, large-first for the opposite. budget is a
+    one-element node counter or None; running out raises _Budget
+    so the caller can restart with naked pairs everywhere.
     """
     if budget is not None:
         budget[0] -= 1
@@ -168,31 +184,19 @@ def search(dom, peers, units, full, out_e, in_e, net, nbr_w, budget):
             raise _Budget
     best = -1
     best_d = 0
-    if nbr_w is None:
-        best_cnt = 99
-        best_deg = -1
-        for i, d in enumerate(dom):
-            if d & (d - 1):
-                cnt = d.bit_count()
-                if cnt < best_cnt or (cnt == best_cnt
-                                       and abs(net[i]) > best_deg):
-                    best_cnt = cnt
-                    best_deg = abs(net[i])
-                    best = i
-                    best_d = d
-    else:
-        best_key = 1e18
-        for i, d in enumerate(dom):
-            if d & (d - 1):
-                dd = 0
-                for p, w in nbr_w[i]:
-                    if dom[p] & (dom[p] - 1):
-                        dd += w
-                key = d.bit_count() / (dd + 1)
-                if key < best_key:
-                    best_key = key
-                    best = i
-                    best_d = d
+    best_cnt = 99
+    best_deg = -1
+    for i, d in enumerate(dom):
+        if d & (d - 1):
+            cnt = POP[d]
+            deg = net[i]
+            if deg < 0:
+                deg = -deg
+            if cnt < best_cnt or (cnt == best_cnt and deg > best_deg):
+                best_cnt = cnt
+                best_deg = deg
+                best = i
+                best_d = d
     if best < 0:
         return dom
     bits = []
@@ -201,23 +205,22 @@ def search(dom, peers, units, full, out_e, in_e, net, nbr_w, budget):
         bit = d & -d
         d ^= bit
         bits.append(bit)
-    # Value order: a cell that must be smaller than many others probably
-    # is small; one that must be larger than many probably is large.
     if net[best] < 0:
         bits.reverse()
     for bit in bits:
         nd = dom.copy()
         nd[best] = bit
-        if propagate(nd, peers, units, full, out_e, in_e, [best]):
-            r = search(nd, peers, units, full, out_e, in_e,
-                       net, nbr_w, budget)
+        if propagate(nd, peers, units, ubits, full, out_e, in_e,
+                     [best], use_np, ubits[best]):
+            r = search(nd, peers, units, ubits, full, out_e, in_e,
+                       net, use_np, budget)
             if r is not None:
                 return r
     return None
 
 
 def solve_puzzle(n, givens, edges):
-    peers, units, full = ctx_for(n)
+    peers, units, ubits, full = ctx_for(n)
     m = n * n
     out_e = [[] for _ in range(m)]
     in_e = [[] for _ in range(m)]
@@ -225,9 +228,9 @@ def solve_puzzle(n, givens, edges):
         out_e[a].append(b)
         in_e[b].append(a)
 
-    # Longest-chain bounds through the inequality DAG (Kahn topo order).
-    # lo[c] = 1 + longest chain of predecessors; hi[c] = n - longest
-    # chain of successors. Bounds flow through empty cells.
+    # Longest-chain bounds through the inequality DAG (Kahn topo):
+    # lo[c] = 1 + longest predecessor chain, hi[c] = n - longest
+    # successor chain. Bounds flow through empty cells.
     indeg = [len(in_e[c]) for c in range(m)]
     topo = [c for c in range(m) if indeg[c] == 0]
     lo = [1] * m
@@ -250,42 +253,39 @@ def solve_puzzle(n, givens, edges):
                 hi[a] = prv
 
     dom = [0] * m
+    stack = []
     for i in range(m):
         g = givens[i]
         if g:
             dom[i] = 1 << (g - 1)
+            stack.append(i)
         else:
-            # bits lo[i]..hi[i]
             dom[i] = ((1 << hi[i]) - 1) ^ ((1 << (lo[i] - 1)) - 1)
-
     net = [len(out_e[i]) - len(in_e[i]) for i in range(m)]
-    if not propagate(dom, peers, units, full, out_e, in_e, list(range(m))):
+    if not propagate(dom, peers, units, ubits, full, out_e, in_e,
+                     stack, True, (1 << (2 * n)) - 1):
         return None
     try:
-        return search(dom, peers, units, full, out_e, in_e,
-                      net, None, [250])
+        return search(dom, peers, units, ubits, full, out_e, in_e,
+                      net, False, [400])
     except _Budget:
         pass
-    # Hard puzzle: restart with the strong branching heuristic.
-    nbr_w = []
-    for i in range(m):
-        lst = [(p, 1) for p in peers[i]]
-        lst += [(p, 30) for p in out_e[i]]
-        lst += [(p, 30) for p in in_e[i]]
-        nbr_w.append(lst)
-    return search(dom, peers, units, full, out_e, in_e, net, nbr_w, None)
+    # Hard puzzle: restart with naked pairs at every node.
+    return search(dom, peers, units, ubits, full, out_e, in_e,
+                  net, True, None)
+
+
+DIG = " 12345678"
 
 
 def solve(data):
     nums = list(map(int, data.split()))
     if not nums:
         return ""
-    pos = 0
-    t = nums[pos]
-    pos += 1
+    pos = 1
     lines = []
     append = lines.append
-    for _ in range(t):
+    for _ in range(nums[0]):
         n = nums[pos]
         k = nums[pos + 1]
         pos += 2
@@ -294,27 +294,24 @@ def solve(data):
         pos += m
         edges = []
         for _ in range(k):
-            r1 = nums[pos]
-            c1 = nums[pos + 1]
-            r2 = nums[pos + 2]
-            c2 = nums[pos + 3]
+            edges.append((nums[pos] * n + nums[pos + 1],
+                          nums[pos + 2] * n + nums[pos + 3]))
             pos += 4
-            edges.append((r1 * n + c1, r2 * n + c2))
         sol = solve_puzzle(n, givens, edges)
-        # sol is a list of singleton bitmasks; value = bit_length
+        vals = list(map(int.bit_length, sol))
         for r in range(n):
-            base = r * n
-            append(" ".join(str(sol[base + c].bit_length())
-                            for c in range(n)))
+            append(" ".join(map(DIG.__getitem__, vals[r * n:r * n + n])))
     return "\n".join(lines) + "\n"
 
 
 def main():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     in_path = None
     try:
-        for name in os.listdir("/input"):
+        for name in os.listdir(in_dir):
             if name.endswith(".in"):
-                in_path = "/input/" + name
+                in_path = os.path.join(in_dir, name)
                 break
     except OSError:
         in_path = None
@@ -323,12 +320,11 @@ def main():
             data = f.read()
         out = solve(data)
         stem = os.path.basename(in_path)[:-3]
-        os.makedirs("/output", exist_ok=True)
-        with open("/output/" + stem + ".out", "w") as f:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, stem + ".out"), "w") as f:
             f.write(out)
     else:
-        data = sys.stdin.buffer.read()
-        sys.stdout.write(solve(data))
+        sys.stdout.write(solve(sys.stdin.buffer.read()))
 
 
 if __name__ == "__main__":
